@@ -14,6 +14,15 @@ class ContentSummarizer:
         self.max_length = max_length or Config.SUMMARY_MAX_LENGTH
         self.min_length = min_length or Config.SUMMARY_MIN_LENGTH
         self.stopwords = self._get_chinese_stopwords()
+        self._jieba_available = self._check_jieba()
+    
+    def _check_jieba(self) -> bool:
+        try:
+            import jieba
+            return True
+        except ImportError:
+            logger.warning("jieba library not installed. Using simple tokenization.")
+            return False
     
     def _get_chinese_stopwords(self) -> set:
         return {
@@ -38,6 +47,52 @@ class ContentSummarizer:
             'same', 'so', 'than', 'too', 'very', 's', 't', 'just', 'don', 'now'
         }
     
+    def tokenize(self, text: str) -> List[str]:
+        if self._jieba_available:
+            import jieba
+            words = list(jieba.cut(text, cut_all=False))
+            return [w.strip() for w in words if w.strip() and len(w.strip()) > 0]
+        else:
+            return self._simple_tokenize(text)
+    
+    def _simple_tokenize(self, text: str) -> List[str]:
+        tokens = []
+        english_pattern = re.compile(r'[a-zA-Z]+')
+        number_pattern = re.compile(r'\d+')
+        
+        i = 0
+        while i < len(text):
+            char = text[i]
+            
+            english_match = english_pattern.match(text, i)
+            if english_match:
+                tokens.append(english_match.group().lower())
+                i = english_match.end()
+                continue
+            
+            number_match = number_pattern.match(text, i)
+            if number_match:
+                tokens.append(number_match.group())
+                i = number_match.end()
+                continue
+            
+            if '\u4e00' <= char <= '\u9fff':
+                if i + 1 < len(text) and '\u4e00' <= text[i+1] <= '\u9fff':
+                    bigram = text[i:i+2]
+                    tokens.append(bigram)
+                    i += 1
+                else:
+                    tokens.append(char)
+                    i += 1
+                continue
+            
+            if char.strip():
+                tokens.append(char)
+            
+            i += 1
+        
+        return tokens
+    
     def preprocess_text(self, text: str) -> str:
         text = re.sub(r'[^\w\s\u4e00-\u9fff]', ' ', text)
         text = re.sub(r'\s+', ' ', text)
@@ -50,23 +105,24 @@ class ContentSummarizer:
         return sentences
     
     def split_words(self, text: str) -> List[str]:
-        chinese_pattern = r'[\u4e00-\u9fff]'
-        english_pattern = r'[a-zA-Z]+'
+        words = self.tokenize(text)
         
-        chinese_chars = re.findall(chinese_pattern, text)
-        english_words = re.findall(english_pattern, text)
-        
-        words = []
-        for char in chinese_chars:
-            if char not in self.stopwords:
-                words.append(char)
-        
-        for word in english_words:
+        filtered_words = []
+        for word in words:
             word_lower = word.lower()
-            if word_lower not in self.stopwords and len(word_lower) > 1:
-                words.append(word_lower)
+            if word_lower not in self.stopwords:
+                if len(word) >= 2:
+                    filtered_words.append(word)
+                elif re.match(r'[a-zA-Z]+', word) and len(word) > 1:
+                    filtered_words.append(word_lower)
         
-        return words
+        if not filtered_words:
+            for word in words:
+                word_lower = word.lower()
+                if word_lower not in self.stopwords and word.strip():
+                    filtered_words.append(word)
+        
+        return filtered_words
     
     def calculate_word_frequency(self, text: str) -> Dict[str, float]:
         words = self.split_words(text)
@@ -101,14 +157,20 @@ class ContentSummarizer:
             
             for word in words:
                 if word in word_freq:
-                    score += word_freq[word]
+                    word_score = word_freq[word]
+                    if len(word) >= 2:
+                        word_score *= 1.5
+                    score += word_score
                     significant_words += 1
             
             if significant_words > 0:
                 score = score / significant_words
             
-            if len(sentence) > 10:
+            if len(sentence) > 20:
                 score *= 1.2
+            
+            if i < 3:
+                score *= 1.1
             
             sentence_scores.append((i, score))
         
@@ -144,7 +206,7 @@ class ContentSummarizer:
                 selected_indices.add(idx)
                 current_length += len(sentence)
                 
-                if current_length >= self.min_length:
+                if current_length >= self.min_length and len(top_sentences) >= 2:
                     break
         
         top_sentences.sort(key=lambda x: x[0])
@@ -156,7 +218,7 @@ class ContentSummarizer:
         
         return summary
     
-    def extract_topic(self, text: str, max_keywords: int = 5) -> str:
+    def extract_topic(self, text: str, max_keywords: int = 3) -> str:
         if not text or not text.strip():
             return "未知主题"
         
@@ -164,17 +226,55 @@ class ContentSummarizer:
         if not word_freq:
             return "未知主题"
         
-        sorted_words = sorted(word_freq.items(), key=lambda x: x[1], reverse=True)
+        def is_chinese_word(word):
+            return bool(re.search(r'[\u4e00-\u9fff]', word))
+        
+        def word_score(word, freq):
+            score = freq
+            if len(word) >= 2:
+                score *= 2
+            if is_chinese_word(word):
+                score *= 1.5
+            return score
+        
+        sorted_words = sorted(word_freq.items(), key=lambda x: word_score(x[0], x[1]), reverse=True)
+        
+        chinese_words = []
+        english_words = []
+        other_words = []
+        
+        for word, freq in sorted_words:
+            if len(word) >= 2:
+                if is_chinese_word(word):
+                    chinese_words.append((word, freq))
+                elif re.match(r'[a-zA-Z]+', word):
+                    english_words.append((word, freq))
+                else:
+                    other_words.append((word, freq))
         
         keywords = []
-        for word, freq in sorted_words[:max_keywords]:
-            if len(word) >= 1:
+        
+        for word, freq in chinese_words[:max_keywords]:
+            keywords.append(word)
+        
+        remaining = max_keywords - len(keywords)
+        if remaining > 0:
+            for word, freq in english_words[:remaining]:
+                keywords.append(word)
+        
+        remaining = max_keywords - len(keywords)
+        if remaining > 0:
+            for word, freq in other_words[:remaining]:
+                keywords.append(word)
+        
+        if not keywords:
+            for word, freq in sorted_words[:max_keywords]:
                 keywords.append(word)
         
         if not keywords:
             return "未知主题"
         
-        return "".join(keywords)
+        return "".join(keywords[:max_keywords])
     
     def summarize_document(self, document: Dict[str, Any]) -> Dict[str, Any]:
         if not document or not document.get('content'):
